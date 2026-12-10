@@ -28,7 +28,7 @@ async def _available_models():
     if time.monotonic() < _model_cache_until:
         return _model_cache
     try:
-        pager = await _client.aio.models.list(config=types.ListModelsConfig(page_size=100))
+        pager = await _client.aio.models.list(config=types.ListModelsConfig(page_size=100, http_options=types.HttpOptions(timeout=3000)))
         names = []
         async for item in pager:
             name = (item.name or "").removeprefix("models/")
@@ -55,14 +55,13 @@ async def call_llm_json(
 ) -> dict:
     """Try the primary model, then available alternatives on transient failures."""
     last_error: Exception | None = None
-    available = await _available_models()
-    models = list(dict.fromkeys([
-        *([MODEL] if not available or MODEL in available else []),
-        *available,
-    ]))[:4] or [MODEL]
-    for attempt, model in enumerate(models):
+    model = MODEL
+    for attempt in range(2):
         if attempt:
-            await asyncio.sleep(min(2 ** attempt, 4))
+            available = await _available_models()
+            model = next((m for m in available if m != MODEL and m.startswith("gemini-3")), MODEL)
+            if model == MODEL:
+                await asyncio.sleep(1)
         try:
             print(f"call_llm_json using model={model}", flush=True)
             response = await _client.aio.models.generate_content(
@@ -72,7 +71,8 @@ async def call_llm_json(
                     temperature=temperature,
                     max_output_tokens=max_tokens,
                     response_mime_type="application/json",
-                    http_options=types.HttpOptions(timeout=25000),
+                    thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+                    http_options=types.HttpOptions(timeout=15000),
                 ),
             )
             if not response.text:
