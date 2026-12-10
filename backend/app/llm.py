@@ -1,4 +1,6 @@
+import asyncio
 import json
+import os
 import re
 
 from fastapi import HTTPException, status
@@ -7,11 +9,9 @@ from google.genai import types
 
 from app.config import settings
 
-MODEL = "gemini-3.6-flash"
-
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 _client = genai.Client(api_key=settings.gemini_api_key)
-
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+_FENCE_RE = re.compile(r"^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$", re.MULTILINE)
 
 
 def _strip_code_fences(text: str) -> str:
@@ -24,47 +24,49 @@ async def call_llm_json(
     max_tokens: int = 2000,
     thinking_level: types.ThinkingLevel = types.ThinkingLevel.LOW,
 ) -> dict:
-    """Calls the LLM expecting a JSON-only response. Retries the call once on any
-    failure — a bad/non-JSON response, or the API call itself raising (network
-    error, timeout, rate limit, auth) — then raises a 502 with a user-readable
-    message instead of letting the raw exception surface as a 500.
-
-    thinking_level is the main latency knob. gemini-3.6-flash defaults to MEDIUM
-    thinking, which adds seconds of hidden reasoning before the first output token.
-    These tasks (write one short question, fill in a rubric) don't need it, so
-    callers pass MINIMAL/LOW. Don't also set thinking_budget — Gemini 3 errors if
-    both are given.
-
-    max_tokens must still leave headroom beyond the JSON answer itself, because
-    thinking tokens count against max_output_tokens. With thinking turned down,
-    2000 is plenty; a tight budget plus heavy thinking can return an empty
-    response (finish_reason=MAX_TOKENS) with no error raised.
-    """
+    """Try the primary model, then available alternatives on transient failures."""
     last_error: Exception | None = None
-    for attempt in range(2):
+    models = list(dict.fromkeys([
+        MODEL,
+        *[m.strip() for m in os.getenv(
+            "GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-2.5-flash"
+        ).split(",") if m.strip()],
+    ]))
+    for attempt, model in enumerate(models):
+        if attempt:
+            await asyncio.sleep(min(2 ** attempt, 4))
         try:
+            thinking = (
+                types.ThinkingConfig(thinking_budget=0)
+                if model.startswith("gemini-2.5-flash")
+                else types.ThinkingConfig(thinking_level=thinking_level)
+            )
+            print(f"call_llm_json using model={model}", flush=True)
             response = await _client.aio.models.generate_content(
-                model=MODEL,
+                model=model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     temperature=temperature,
                     max_output_tokens=max_tokens,
                     response_mime_type="application/json",
-                    thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+                    thinking_config=thinking,
                     http_options=types.HttpOptions(timeout=15000),
                 ),
             )
             if not response.text:
-                finish_reason = response.candidates[0].finish_reason if response.candidates else None
-                raise ValueError(f"Empty response from model (finish_reason={finish_reason})")
-            cleaned = _strip_code_fences(response.text)
-            return json.loads(cleaned)
-        except Exception as exc:  # noqa: BLE001 - any failure here is retried once, then surfaced as 502
-            print(f"call_llm_json attempt {attempt + 1} failed: {exc!r}", flush=True)
+                raise ValueError("Empty response from model")
+            result = json.loads(_strip_code_fences(response.text))
+            if not isinstance(result, dict):
+                raise ValueError("Expected JSON object")
+            return result
+        except Exception as exc:
             last_error = exc
-            continue
+            code = getattr(exc, "code", None)
+            print(f"call_llm_json model={model} failed: {exc!r}", flush=True)
+            if code in (401, 403):
+                break
 
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
-        detail="The AI service returned an unexpected response. Please try again.",
+        detail="The AI service is temporarily unavailable. Please try again.",
     ) from last_error
