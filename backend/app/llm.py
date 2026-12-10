@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import time
 
 from fastapi import HTTPException, status
 from google import genai
@@ -18,6 +19,34 @@ def _strip_code_fences(text: str) -> str:
     return _FENCE_RE.sub("", text.strip()).strip()
 
 
+_model_cache = []
+_model_cache_until = 0.0
+
+
+async def _available_models():
+    global _model_cache, _model_cache_until
+    if time.monotonic() < _model_cache_until:
+        return _model_cache
+    try:
+        pager = await _client.aio.models.list(config=types.ListModelsConfig(page_size=100))
+        names = []
+        async for item in pager:
+            name = (item.name or "").removeprefix("models/")
+            actions = item.supported_actions or []
+            if (name.startswith("gemini-") and "generateContent" in actions
+                and "flash" in name and not any(x in name for x in
+                    ("image", "audio", "tts", "live", "embedding", "robotics", "2.5"))):
+                names.append(name)
+        names = sorted(set(names), key=lambda n: ("lite" not in n, "preview" in n, n))
+        _model_cache = names
+        _model_cache_until = time.monotonic() + 300
+        print(f"Available Gemini text models: {names}", flush=True)
+        return names
+    except Exception as exc:
+        print(f"Gemini model discovery failed: {exc!r}", flush=True)
+        return []
+
+
 async def call_llm_json(
     prompt: str,
     temperature: float,
@@ -26,21 +55,15 @@ async def call_llm_json(
 ) -> dict:
     """Try the primary model, then available alternatives on transient failures."""
     last_error: Exception | None = None
+    available = await _available_models()
     models = list(dict.fromkeys([
-        MODEL,
-        *[m.strip() for m in os.getenv(
-            "GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-2.5-flash"
-        ).split(",") if m.strip()],
-    ]))
+        *([MODEL] if not available or MODEL in available else []),
+        *available,
+    ]))[:4] or [MODEL]
     for attempt, model in enumerate(models):
         if attempt:
             await asyncio.sleep(min(2 ** attempt, 4))
         try:
-            thinking = (
-                types.ThinkingConfig(thinking_budget=0)
-                if model.startswith("gemini-2.5-flash")
-                else types.ThinkingConfig(thinking_level=thinking_level)
-            )
             print(f"call_llm_json using model={model}", flush=True)
             response = await _client.aio.models.generate_content(
                 model=model,
@@ -49,8 +72,7 @@ async def call_llm_json(
                     temperature=temperature,
                     max_output_tokens=max_tokens,
                     response_mime_type="application/json",
-                    thinking_config=thinking,
-                    http_options=types.HttpOptions(timeout=15000),
+                    http_options=types.HttpOptions(timeout=25000),
                 ),
             )
             if not response.text:
