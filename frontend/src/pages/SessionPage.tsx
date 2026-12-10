@@ -8,7 +8,6 @@ import {
   getNextQuestion,
   getSession,
   parseAttemptError,
-  rescoreAttempt,
 } from '../api'
 import type { AttemptScoreResponse, InputMode, QuestionOut, SessionOut } from '../api'
 import { useActiveSession } from '../activeSession'
@@ -185,20 +184,6 @@ export default function SessionPage() {
       })
   }
 
-  function retryScoring(questionId: string) {
-    const current = answers[questionId]
-    if (!current) return
-    updateAnswer(questionId, { status: 'submitting', errorMessage: undefined })
-    if (current.attemptId) {
-      // Answer is already saved server-side — only the scoring failed.
-      rescoreAttempt(current.attemptId)
-        .then((score) => updateAnswer(questionId, { status: 'scored', score, attemptId: score.attempt_id }))
-        .catch((err) => updateAnswer(questionId, { status: 'error', errorMessage: parseAttemptError(err).message }))
-    } else {
-      scoreInBackground(questionId, current.answer, current.inputMode)
-    }
-  }
-
   async function handleSubmit(questionId: string) {
     const current = answers[questionId]
     if (!current || !current.answer.trim() || !sessionId) return
@@ -341,9 +326,6 @@ export default function SessionPage() {
   const state = answers[question.id] ?? initialState()
   const answered = state.status !== 'idle'
   const scoringInFlight = questions.some((q) => answers[q.id]?.status === 'submitting')
-  const failedScores = questions
-    .map((q, i) => ({ q, i, a: answers[q.id] }))
-    .filter(({ a }) => a?.status === 'error')
   const answeredCount = questions.filter((q) => answers[q.id]?.status === 'scored').length
 
   return (
@@ -388,15 +370,6 @@ export default function SessionPage() {
           </div>
         </div>
       )}
-
-      {failedScores.map(({ q, i, a }) => (
-        <div key={q.id}>
-          <ErrorBox message={`Couldn't score Question ${i + 1}: ${a?.errorMessage ?? 'Something went wrong.'}`} />
-          <button type="button" className="btn-secondary" onClick={() => retryScoring(q.id)}>
-            Retry scoring
-          </button>
-        </div>
-      ))}
 
       <div className="panel question-panel">
         <h3>{question.text}</h3>
