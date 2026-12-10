@@ -201,8 +201,13 @@ export async function listSessions(): Promise<SessionListItem[]> {
   return res.data
 }
 
-export async function getNextQuestion(sessionId: string): Promise<QuestionOut> {
-  const res = await client.post<QuestionOut>(`/api/sessions/${sessionId}/next`)
+/** Pass the question the user is currently on as `afterQuestionId`: the call then becomes
+ * idempotent (asking twice returns the same next question instead of generating two), which
+ * is what makes it safe to prefetch the next question while the user is still answering. */
+export async function getNextQuestion(sessionId: string, afterQuestionId?: string): Promise<QuestionOut> {
+  const res = await client.post<QuestionOut>(`/api/sessions/${sessionId}/next`, null, {
+    params: afterQuestionId ? { after: afterQuestionId } : undefined,
+  })
   return res.data
 }
 

@@ -18,16 +18,27 @@ def _strip_code_fences(text: str) -> str:
     return _FENCE_RE.sub("", text.strip()).strip()
 
 
-async def call_llm_json(prompt: str, temperature: float, max_tokens: int = 8000) -> dict:
+async def call_llm_json(
+    prompt: str,
+    temperature: float,
+    max_tokens: int = 2000,
+    thinking_level: types.ThinkingLevel = types.ThinkingLevel.LOW,
+) -> dict:
     """Calls the LLM expecting a JSON-only response. Retries the call once on any
     failure — a bad/non-JSON response, or the API call itself raising (network
     error, timeout, rate limit, auth) — then raises a 502 with a user-readable
     message instead of letting the raw exception surface as a 500.
 
-    max_tokens must leave headroom beyond the JSON answer itself: this model
-    spends part of max_output_tokens on internal "thinking" tokens before
-    writing the response, so a tight budget can be fully consumed by thinking
-    and return an empty response (finish_reason=MAX_TOKENS) with no error raised.
+    thinking_level is the main latency knob. gemini-3.6-flash defaults to MEDIUM
+    thinking, which adds seconds of hidden reasoning before the first output token.
+    These tasks (write one short question, fill in a rubric) don't need it, so
+    callers pass MINIMAL/LOW. Don't also set thinking_budget — Gemini 3 errors if
+    both are given.
+
+    max_tokens must still leave headroom beyond the JSON answer itself, because
+    thinking tokens count against max_output_tokens. With thinking turned down,
+    2000 is plenty; a tight budget plus heavy thinking can return an empty
+    response (finish_reason=MAX_TOKENS) with no error raised.
     """
     last_error: Exception | None = None
     for attempt in range(2):
@@ -38,6 +49,8 @@ async def call_llm_json(prompt: str, temperature: float, max_tokens: int = 8000)
                 config=types.GenerateContentConfig(
                     temperature=temperature,
                     max_output_tokens=max_tokens,
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
                     http_options=types.HttpOptions(timeout=15000),
                 ),
             )

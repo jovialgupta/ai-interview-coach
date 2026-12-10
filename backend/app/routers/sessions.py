@@ -1,7 +1,9 @@
+import asyncio
 import difflib
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from google.genai import types as genai_types
 
 from app.db import get_pool
 from app.deps import get_current_user
@@ -14,7 +16,7 @@ router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 # A generated question counts as a repeat of one already asked in this session
 # if they're this similar — catches near-duplicate rephrasings, not just exact matches.
 SIMILARITY_THRESHOLD = 0.82
-MAX_GENERATION_ATTEMPTS = 3
+MAX_GENERATION_ATTEMPTS = 2
 
 
 def _is_too_similar(candidate: str, existing: list[str]) -> bool:
@@ -45,7 +47,12 @@ async def _generate_one_question(
             resume_parsed_json=resume_parsed_json,
             previous_questions="\n".join(f"- {t}" for t in avoid_texts),
         )
-        generated = await call_llm_json(prompt, temperature=0.9)
+        generated = await call_llm_json(
+            prompt,
+            temperature=0.9,
+            max_tokens=1000,
+            thinking_level=genai_types.ThinkingLevel.MINIMAL,
+        )
         questions = generated.get("questions", [])
         if not questions or not all(isinstance(q, dict) and q.get("text") for q in questions):
             raise HTTPException(
@@ -127,8 +134,33 @@ async def create_session(body: CreateSessionRequest, user_id: str = Depends(get_
     )
 
 
+# One lock per session so two simultaneous /next calls (double-click, React
+# StrictMode double effect, a retry racing a prefetch) can't both generate and
+# insert a question at the same position. In-process only: fine for a single
+# uvicorn worker; use an advisory lock in Postgres if you scale to several.
+_next_locks: dict[str, asyncio.Lock] = {}
+
+
+def _question_out(row) -> QuestionOut:
+    return QuestionOut(
+        id=str(row["id"]),
+        text=row["text"],
+        type=row["type"],
+        targets=row["targets"],
+        order_index=row["order_index"],
+    )
+
+
 @router.post("/{session_id}/next", response_model=QuestionOut)
-async def next_question(session_id: str, user_id: str = Depends(get_current_user)):
+async def next_question(
+    session_id: str,
+    after: str | None = Query(
+        default=None,
+        description="ID of the question the user is currently on. Makes this call idempotent: "
+        "if the question after it was already generated (e.g. prefetched), it is returned as-is.",
+    ),
+    user_id: str = Depends(get_current_user),
+):
     pool = get_pool()
     session_row = await pool.fetchrow(
         """
@@ -144,58 +176,85 @@ async def next_question(session_id: str, user_id: str = Depends(get_current_user
     if session_row["question_count"] is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This session has already finished.")
 
-    existing_rows = await pool.fetch(
-        "SELECT text, order_index FROM questions WHERE session_id = $1 ORDER BY order_index ASC",
-        session_id,
-    )
-    avoid_texts = [r["text"] for r in existing_rows]
-    next_index = (existing_rows[-1]["order_index"] + 1) if existing_rows else 0
+    async with _next_locks.setdefault(session_id, asyncio.Lock()):
+        existing_rows = await pool.fetch(
+            "SELECT id, text, type, targets, order_index FROM questions WHERE session_id = $1 ORDER BY order_index ASC",
+            session_id,
+        )
 
-    question = await _generate_one_question(
-        pool,
-        user_id,
-        session_row["role"],
-        session_row["interview_type"],
-        session_row["difficulty"],
-        avoid_texts,
-    )
+        if after is not None:
+            after_row = next((r for r in existing_rows if str(r["id"]) == after), None)
+            if after_row is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question not found.")
+            already_generated = next((r for r in existing_rows if r["order_index"] > after_row["order_index"]), None)
+            if already_generated is not None:
+                return _question_out(already_generated)
 
-    row = await pool.fetchrow(
-        """
-        INSERT INTO questions (session_id, text, type, targets, order_index)
-        VALUES ($1, $2, $3, $4, $5)
-        RETURNING id, text, type, targets, order_index
-        """,
-        session_id,
-        question["text"],
-        question.get("type", "technical"),
-        question.get("targets"),
-        next_index,
-    )
+        avoid_texts = [r["text"] for r in existing_rows]
+        next_index = (existing_rows[-1]["order_index"] + 1) if existing_rows else 0
 
-    return QuestionOut(
-        id=str(row["id"]),
-        text=row["text"],
-        type=row["type"],
-        targets=row["targets"],
-        order_index=row["order_index"],
-    )
+        question = await _generate_one_question(
+            pool,
+            user_id,
+            session_row["role"],
+            session_row["interview_type"],
+            session_row["difficulty"],
+            avoid_texts,
+        )
+
+        row = await pool.fetchrow(
+            """
+            INSERT INTO questions (session_id, text, type, targets, order_index)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, text, type, targets, order_index
+            """,
+            session_id,
+            question["text"],
+            question.get("type", "technical"),
+            question.get("targets"),
+            next_index,
+        )
+
+    return _question_out(row)
 
 
 @router.post("/{session_id}/finish", response_model=SessionOut)
 async def finish_session(session_id: str, user_id: str = Depends(get_current_user)):
     pool = get_pool()
-    row = await pool.fetchrow(
-        """
-        UPDATE interview_sessions
-        SET question_count = (SELECT COUNT(*) FROM questions WHERE session_id = interview_sessions.id),
-            finished_at = now()
-        WHERE id = $1 AND user_id = $2
-        RETURNING id, role, difficulty, interview_type, question_count, created_at
-        """,
-        session_id,
-        user_id,
-    )
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            # The next question is generated in advance while the user answers the current
+            # one. If they finish now, that look-ahead question was never shown — drop it so
+            # it doesn't inflate question_count. The current unanswered question (the first
+            # one without an attempt) is kept, as before.
+            await conn.execute(
+                """
+                DELETE FROM questions q
+                USING interview_sessions s
+                WHERE q.session_id = $1
+                  AND s.id = q.session_id AND s.user_id = $2
+                  AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.question_id = q.id)
+                  AND q.order_index > COALESCE((
+                        SELECT MIN(q2.order_index) FROM questions q2
+                        WHERE q2.session_id = $1
+                          AND NOT EXISTS (SELECT 1 FROM attempts a2 WHERE a2.question_id = q2.id)
+                      ), 2147483647)
+                """,
+                session_id,
+                user_id,
+            )
+            row = await conn.fetchrow(
+                """
+                UPDATE interview_sessions
+                SET question_count = (SELECT COUNT(*) FROM questions WHERE session_id = interview_sessions.id),
+                    finished_at = now()
+                WHERE id = $1 AND user_id = $2
+                RETURNING id, role, difficulty, interview_type, question_count, created_at
+                """,
+                session_id,
+                user_id,
+            )
+    _next_locks.pop(session_id, None)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
 

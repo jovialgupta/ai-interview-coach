@@ -8,6 +8,7 @@ import {
   getNextQuestion,
   getSession,
   parseAttemptError,
+  rescoreAttempt,
 } from '../api'
 import type { AttemptScoreResponse, InputMode, QuestionOut, SessionOut } from '../api'
 import { useActiveSession } from '../activeSession'
@@ -50,6 +51,10 @@ export default function SessionPage() {
   const recordingStartedAtRef = useRef<number | null>(null)
   const speechSupported = isSpeechRecognitionSupported()
   const { setActiveSessionId } = useActiveSession()
+  // The next question doesn't depend on the current answer, so it is requested as soon as a
+  // question appears and is usually ready by the time the user finishes typing/speaking.
+  const prefetchRef = useRef<{ forId: string; promise: Promise<QuestionOut> } | null>(null)
+  const currentQuestionId = questions[currentIndex]?.id
 
   useEffect(() => {
     if (!sessionId || sessionDone) {
@@ -72,13 +77,13 @@ export default function SessionPage() {
               q.id,
               q.attempt
                 ? {
-                    answer: '',
-                    inputMode: 'typed' as InputMode,
-                    status: 'scored' as const,
-                    score: q.attempt,
-                    attemptId: q.attempt.attempt_id,
-                    speakingSeconds: 0,
-                  }
+                  answer: '',
+                  inputMode: 'typed' as InputMode,
+                  status: 'scored' as const,
+                  score: q.attempt,
+                  attemptId: q.attempt.attempt_id,
+                  speakingSeconds: 0,
+                }
                 : initialState(),
             ]),
           ),
@@ -92,6 +97,14 @@ export default function SessionPage() {
       })
       .catch((err) => setLoadError(apiErrorMessage(err, 'Could not load this session.')))
   }, [sessionId])
+
+  useEffect(() => {
+    if (!sessionId || sessionDone || !currentQuestionId) return
+    if (prefetchRef.current?.forId === currentQuestionId) return
+    const promise = getNextQuestion(sessionId, currentQuestionId)
+    promise.catch(() => { }) // a failed prefetch is handled (retried) when the answer is submitted
+    prefetchRef.current = { forId: currentQuestionId, promise }
+  }, [sessionId, sessionDone, currentQuestionId])
 
   function updateAnswer(questionId: string, patch: Partial<QuestionState>) {
     setAnswers((prev) => ({ ...prev, [questionId]: { ...prev[questionId], ...patch } }))
@@ -147,33 +160,56 @@ export default function SessionPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentIndex, sessionDone])
 
+  // Uses the prefetched question if there is one; falls back to a fresh request if the
+  // prefetch failed or never started.
+  async function takeNext(questionId: string): Promise<QuestionOut> {
+    const cached = prefetchRef.current
+    if (cached && cached.forId === questionId) {
+      try {
+        return await cached.promise
+      } catch {
+        // fall through to a fresh request below
+      }
+    }
+    return getNextQuestion(sessionId!, questionId)
+  }
+
+  // Scoring runs in the background: the score isn't shown until the session summary, so the
+  // user doesn't need to wait for it before seeing the next question.
+  function scoreInBackground(questionId: string, answer: string, inputMode: InputMode) {
+    createAttempt(questionId, answer, inputMode)
+      .then((score) => updateAnswer(questionId, { status: 'scored', score, attemptId: score.attempt_id }))
+      .catch((err) => {
+        const { message, attemptId } = parseAttemptError(err)
+        updateAnswer(questionId, { status: 'error', errorMessage: message, attemptId })
+      })
+  }
+
+  function retryScoring(questionId: string) {
+    const current = answers[questionId]
+    if (!current) return
+    updateAnswer(questionId, { status: 'submitting', errorMessage: undefined })
+    if (current.attemptId) {
+      // Answer is already saved server-side — only the scoring failed.
+      rescoreAttempt(current.attemptId)
+        .then((score) => updateAnswer(questionId, { status: 'scored', score, attemptId: score.attempt_id }))
+        .catch((err) => updateAnswer(questionId, { status: 'error', errorMessage: parseAttemptError(err).message }))
+    } else {
+      scoreInBackground(questionId, current.answer, current.inputMode)
+    }
+  }
+
   async function handleSubmit(questionId: string) {
     const current = answers[questionId]
-    if (!current || !current.answer.trim()) return
+    if (!current || !current.answer.trim() || !sessionId) return
     updateAnswer(questionId, { status: 'submitting', errorMessage: undefined })
     setFetchingNext(true)
     setNextError(null)
 
-    // Fired alongside scoring, not after it — the next question doesn't depend on this
-    // answer's score, so there's no reason to make the user wait through two sequential
-    // spinners when both requests can run at once.
-    const nextPromise = sessionId ? getNextQuestion(sessionId) : Promise.resolve(null)
-
-    let score: AttemptScoreResponse
-    try {
-      score = await createAttempt(questionId, current.answer, current.inputMode)
-    } catch (err) {
-      const { message, attemptId } = parseAttemptError(err)
-      updateAnswer(questionId, { status: 'error', errorMessage: message, attemptId })
-      setFetchingNext(false)
-      nextPromise.catch(() => {})
-      return
-    }
-    updateAnswer(questionId, { status: 'scored', score, attemptId: score.attempt_id })
+    scoreInBackground(questionId, current.answer, current.inputMode)
 
     try {
-      const question = await nextPromise
-      if (question) applyNextQuestion(question)
+      applyNextQuestion(await takeNext(questionId))
     } catch (err) {
       setNextError(apiErrorMessage(err, 'Could not generate the next question. Please try again.'))
     } finally {
@@ -182,17 +218,18 @@ export default function SessionPage() {
   }
 
   function applyNextQuestion(question: QuestionOut) {
-    setQuestions((prev) => [...prev, question])
-    setAnswers((prev) => ({ ...prev, [question.id]: initialState() }))
+    // On a page reload the look-ahead question already came back with the session, so don't add it twice.
+    setQuestions((prev) => (prev.some((q) => q.id === question.id) ? prev : [...prev, question]))
+    setAnswers((prev) => (prev[question.id] ? prev : { ...prev, [question.id]: initialState() }))
     setCurrentIndex((prev) => prev + 1)
   }
 
   async function fetchNext() {
-    if (!sessionId) return
+    if (!sessionId || !currentQuestionId) return
     setFetchingNext(true)
     setNextError(null)
     try {
-      const question = await getNextQuestion(sessionId)
+      const question = await getNextQuestion(sessionId, currentQuestionId)
       applyNextQuestion(question)
     } catch (err) {
       setNextError(apiErrorMessage(err, 'Could not generate the next question. Please try again.'))
@@ -302,7 +339,11 @@ export default function SessionPage() {
 
   const question = questions[currentIndex]
   const state = answers[question.id] ?? initialState()
-  const disabled = state.status === 'submitting' || state.status === 'scored'
+  const answered = state.status !== 'idle'
+  const scoringInFlight = questions.some((q) => answers[q.id]?.status === 'submitting')
+  const failedScores = questions
+    .map((q, i) => ({ q, i, a: answers[q.id] }))
+    .filter(({ a }) => a?.status === 'error')
   const answeredCount = questions.filter((q) => answers[q.id]?.status === 'scored').length
 
   return (
@@ -316,10 +357,10 @@ export default function SessionPage() {
         <button
           type="button"
           className="btn-link"
-          disabled={fetchingNext || state.status === 'submitting'}
+          disabled={fetchingNext || scoringInFlight}
           onClick={() => setShowFinishConfirm(true)}
         >
-          Finish session
+          {scoringInFlight ? 'Scoring your last answer…' : 'Finish session'}
         </button>
       </div>
 
@@ -348,10 +389,19 @@ export default function SessionPage() {
         </div>
       )}
 
+      {failedScores.map(({ q, i, a }) => (
+        <div key={q.id}>
+          <ErrorBox message={`Couldn't score Question ${i + 1}: ${a?.errorMessage ?? 'Something went wrong.'}`} />
+          <button type="button" className="btn-secondary" onClick={() => retryScoring(q.id)}>
+            Retry scoring
+          </button>
+        </div>
+      ))}
+
       <div className="panel question-panel">
         <h3>{question.text}</h3>
 
-        {state.status === 'scored' && state.score ? (
+        {answered ? (
           fetchingNext ? (
             <Loading label="Generating next question…" />
           ) : (
@@ -369,7 +419,6 @@ export default function SessionPage() {
             <textarea
               rows={6}
               value={state.answer}
-              disabled={disabled}
               onChange={(e) => updateAnswer(question.id, { answer: e.target.value })}
               placeholder="Type your answer here..."
             />
@@ -380,7 +429,6 @@ export default function SessionPage() {
                   type="radio"
                   name={`mode-${question.id}`}
                   checked={state.inputMode === 'typed'}
-                  disabled={disabled}
                   onChange={() => updateAnswer(question.id, { inputMode: 'typed' })}
                 />
                 Typed
@@ -390,7 +438,6 @@ export default function SessionPage() {
                   type="radio"
                   name={`mode-${question.id}`}
                   checked={state.inputMode === 'spoken'}
-                  disabled={disabled}
                   onChange={() => updateAnswer(question.id, { inputMode: 'spoken' })}
                 />
                 Spoken (transcript)
@@ -404,7 +451,6 @@ export default function SessionPage() {
                     <button
                       type="button"
                       className={isRecording ? 'btn-primary recording' : 'btn-primary'}
-                      disabled={disabled}
                       onClick={() => (isRecording ? stopRecording() : startRecording(question.id))}
                     >
                       {isRecording ? 'Stop recording' : 'Start recording'}
@@ -422,17 +468,11 @@ export default function SessionPage() {
             <button
               type="button"
               className="btn-primary"
-              disabled={disabled || !state.answer.trim()}
+              disabled={!state.answer.trim()}
               onClick={() => handleSubmit(question.id)}
             >
-              {state.status === 'submitting' ? 'Submitting…' : 'Submit answer'}
+              Submit answer
             </button>
-
-            {state.status === 'error' && (
-              <div>
-                <ErrorBox message={state.errorMessage ?? 'Something went wrong.'} />
-              </div>
-            )}
           </>
         )}
       </div>
