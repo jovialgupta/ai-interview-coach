@@ -7,7 +7,7 @@ from google.genai import types
 
 from app.config import settings
 
-MODEL = "gemini-3.6-flash"
+MODEL = "gemini-3.5-flash-lite"
 
 _client = genai.Client(api_key=settings.gemini_api_key)
 
